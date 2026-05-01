@@ -235,6 +235,154 @@ Users describing these situations need **migration pipeline** workflows:
 
 ---
 
+## DE Decision Flow
+
+Decision trees extracted from the Snowflake DE Feature Decision Flow diagram. Use these during Phase 1 (Understand) and Phase 2 (Plan) to route users to the right feature — especially when they describe symptoms rather than asking for a specific tool.
+
+---
+
+### Ingestion Decision (V1 — by data motion type)
+
+```
+Is data being ingested into Snowflake?
+│
+├── Streaming / Event-driven (Kafka, IoT, clickstream, CDC events)
+│   │
+│   ├── Does a Kafka connector exist for this source?
+│   │   ├── Yes → Kafka Connector (Snowflake Kafka Connector)
+│   │   └── No  → Snowpipe Streaming V2 (direct SDK ingestion)
+│   │
+│   └── Sub-second latency required?
+│       ├── Yes → Snowpipe Streaming V2
+│       └── No  → Snowpipe V1 (auto-ingest via SQS/SNS)
+│
+└── Batch / Bulk (files, scheduled loads, database exports)
+    │
+    ├── Does OpenFlow have a connector for this source?
+    │   ├── Yes → OpenFlow  ← preferred for structured relational sources
+    │   └── No  →
+    │       ├── File-based (S3, Azure Blob, GCS, local) → COPY INTO
+    │       ├── Auto-ingest on file arrival → Snowpipe V1
+    │       └── Custom / unsupported source → build connector or use COPY INTO
+    │
+    └── Source is a DB (Oracle, SQL Server, SAP, Salesforce, Postgres)?
+        → OpenFlow (200+ pre-built connectors, no data leaves Snowflake trust boundary)
+```
+
+---
+
+### Ingestion Decision (V2 — refined by CDC / latency)
+
+```
+Does the source system support CDC or streaming output?
+│
+├── Yes (CDC / streaming available)
+│   │
+│   └── Is sub-1 minute latency required?
+│       ├── Yes → Snowpipe Streaming V2
+│       │         (sub-second, exactly-once, millions of rows/sec)
+│       └── No  → OpenFlow with CDC connector
+│                 (managed, no infra, structured sources)
+│
+└── No (bulk / batch only)
+    │
+    ├── Does OpenFlow have a connector for this source?
+    │   ├── Yes → OpenFlow
+    │   └── No  →
+    │       ├── Files on cloud storage → COPY INTO or Snowpipe (auto-ingest)
+    │       └── API / custom → COPY INTO via Airflow DAG
+    │
+    └── Is latency acceptable at minutes/hours?
+        ├── Yes → COPY INTO (simplest, lowest cost)
+        └── No  → Reconsider CDC or Snowpipe Streaming V2
+```
+
+**Key rule:** OpenFlow is the default for structured relational/SaaS sources. Snowpipe Streaming V2 is the default for event/streaming sources. COPY INTO is the fallback for file-based batch.
+
+---
+
+### Transformation Decision
+
+```
+Does data need transformation?
+│
+├── No → Data is ready for analytics / AI serving as-is
+│         Skip transformation layer
+│
+└── Yes →
+    │
+    ├── Is transformation SQL-only and incremental (new/changed rows only)?
+    │   │
+    │   └── Is sub-1 minute refresh needed?
+    │       ├── No  → Dynamic Tables  ← default for Snowflake-native pipelines
+    │       │         (declarative SQL, automatic dependency graph, 1-min minimum lag)
+    │       └── Yes → Streams + Tasks
+    │                 (append-only, side effects, sub-minute latency)
+    │
+    ├── Does the team need SQL testing, docs, version control, CI/CD?
+    │   → dbt Projects on Snowflake
+    │     │
+    │     └── Orchestrated via Airflow?
+    │         ├── dbt Core  → cosmos-dbt-core  (Cosmos standard)
+    │         └── dbt Fusion → cosmos-dbt-fusion (Cosmos 1.11+, faster compile)
+    │
+    ├── Does transformation require Python / ML / complex logic?
+    │   → Snowpark Python
+    │     (UDFs, UDAFs, UDTFs, stored procs — Python runs inside Snowflake)
+    │
+    └── Is existing transformation code PySpark (from Databricks / EMR)?
+        → Snowpark Connect (SCOS) first  →  then Snowpark Python
+          (Spark Connect protocol: minimal code changes, fastest migration path)
+```
+
+**Comparison at a glance:**
+
+| Approach | Best for | Latency | Syntax | Overhead |
+|---|---|---|---|---|
+| Dynamic Tables | Snowflake-native incremental SQL | ≥1 min | Declarative SQL | None |
+| Streams + Tasks | Sub-minute, append-only, side effects | <1 min | Procedural SQL | Medium |
+| dbt | SQL + testing + docs + CI/CD | Scheduled | SQL + Jinja | dbt project |
+| Snowpark Python | Python logic, ML, complex transforms | Scheduled | Python | Moderate |
+| Snowpark Connect | Migrate existing PySpark | Scheduled | PySpark (minimal change) | Low |
+
+---
+
+### Interoperability Decision
+
+```
+Does data need to be accessed by external compute engines
+(Spark, Trino, Flink, Athena, Databricks)?
+│
+├── Yes → Iceberg Tables
+│   │
+│   ├── Who manages the Iceberg catalog?
+│   │   ├── Snowflake manages it → Snowflake Managed Iceberg
+│   │   │   (full DML, compaction, file management handled automatically)
+│   │   └── External catalog (AWS Glue, Unity Catalog, Polaris/OpenCatalog)
+│   │       → Catalog Integration  (`iceberg` skill)
+│   │
+│   └── Need to store data on your own cloud storage (S3 / Azure / GCS)?
+│       → External Volume + Iceberg  (storage at object storage prices)
+│
+└── No (Snowflake-only access)
+    │
+    ├── Default → Internal Snowflake Tables
+    │   (best query performance, full DML, simplest governance)
+    │
+    ├── Need to export data to S3 / Azure Blob for downstream systems?
+    │   → COPY INTO external stage
+    │
+    ├── Share data with another Snowflake account (same org)?
+    │   → Declarative Sharing / Internal Marketplace Listing
+    │
+    └── Share data for privacy-safe joint analysis (overlap, activation)?
+        → Data Clean Rooms
+```
+
+**Key rule:** If any non-Snowflake engine needs to read the same data → Iceberg. If Snowflake-only → internal tables. Open format requirement alone is not sufficient justification if Snowflake is the only engine.
+
+---
+
 ## Feature Recommendation Reasoning
 
 Use this section to populate the **"Why these recommendations"** block in every plan. Always cite specific advantages relevant to the user's situation.
